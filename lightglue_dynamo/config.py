@@ -3,6 +3,12 @@ from enum import auto as enum_auto
 from typing import Any
 
 
+class ExportComponent(StrEnum):
+    pipeline = enum_auto()
+    extractor = enum_auto()
+    matcher = enum_auto()
+
+
 class InferenceDevice(StrEnum):
     cpu = enum_auto()
     cuda = enum_auto()

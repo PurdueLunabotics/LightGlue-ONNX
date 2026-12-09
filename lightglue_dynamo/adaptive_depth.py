@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    import onnx
     import torch
 
     from lightglue_dynamo.models import Pipeline
@@ -377,12 +378,18 @@ def export_adaptive_pipeline(
         for value in merged_model.graph.output:
             value.name = renames.get(value.name, value.name)
 
-        metadata = {entry.key: entry.value for entry in merged_model.metadata_props}
-        metadata[ADAPTIVE_DEPTH_METADATA_KEY] = str(matcher.depth_confidence)
-        onnx.helper.set_model_props(merged_model, metadata)
-        onnx.save(merged_model, staged_output, save_as_external_data=False)
-
-        _nest_natural_early_exits(staged_output, matcher.n_layers)
-        _prepare_control_flow_onnx_for_tensorrt(staged_output)
-        onnx.checker.check_model(staged_output, full_check=True)
+        finalize_adaptive_model(merged_model, staged_output, matcher.n_layers, matcher.depth_confidence)
         staged_output.replace(output)
+
+
+def finalize_adaptive_model(model: onnx.ModelProto, output: Path, n_layers: int, depth_confidence: float) -> None:
+    """Write a checked ONNX model with nested adaptive exits."""
+    import onnx
+
+    metadata = {entry.key: entry.value for entry in model.metadata_props}
+    metadata[ADAPTIVE_DEPTH_METADATA_KEY] = str(depth_confidence)
+    onnx.helper.set_model_props(model, metadata)
+    onnx.save(model, output, save_as_external_data=False)
+    _nest_natural_early_exits(output, n_layers)
+    _prepare_control_flow_onnx_for_tensorrt(output)
+    onnx.checker.check_model(output, full_check=True)

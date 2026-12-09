@@ -1,12 +1,13 @@
 from math import ceil, isfinite, sqrt
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Literal, cast
 
 import cv2
 import typer
 
 from lightglue_dynamo.cli_utils import check_multiple_of, preload_nvidia_libraries
-from lightglue_dynamo.config import Extractor, InferenceDevice, RankerMode
+from lightglue_dynamo.config import ExportComponent, Extractor, InferenceDevice, RankerMode
 
 app = typer.Typer()
 
@@ -36,7 +37,7 @@ def export(
         int, typer.Option("-w", "--width", min=0, help="Width of input image. Set to 0 to mark as dynamic.")
     ] = 0,
     num_keypoints: Annotated[
-        int, typer.Option(min=128, help="Number of keypoints outputted by feature extractor.")
+        int, typer.Option(min=128, help="Number of keypoints per image produced or consumed by the model.")
     ] = 1024,
     opset: Annotated[int, typer.Option(min=16, max=20, help="ONNX opset version of exported model.")] = 20,
     portable_deform_conv: Annotated[
@@ -72,11 +73,13 @@ def export(
         ),
     ] = -1.0,
     fp16: Annotated[bool, typer.Option("--fp16", help="Whether to also convert to FP16.")] = False,
+    component: Annotated[
+        ExportComponent, typer.Option(help="Export the pipeline, the extractor, or the LightGlue matcher.")
+    ] = ExportComponent.pipeline,
 ) -> None:
     """Export LightGlue to ONNX."""
     import onnx
     import torch
-    from onnxruntime.transformers.float16 import convert_float_to_float16
     from onnxscript import opset20 as onnx_op
 
     from lightglue_dynamo.models import DISK, LightGlue, Pipeline, RaCoALIKED, SuperPoint
@@ -87,6 +90,8 @@ def export(
         )
     adaptive_depth = depth_confidence != -1
     if adaptive_depth:
+        if component is ExportComponent.extractor:
+            raise typer.BadParameter("Adaptive depth applies to LightGlue", param_hint="--depth-confidence")
         if opset != 20:
             raise typer.BadParameter("Adaptive-depth export requires --opset 20", param_hint="--opset")
         if fp16:
@@ -106,61 +111,79 @@ def export(
         raise typer.BadParameter("RaCo ranker options are only supported for the raco_aliked extractor")
     if bypass_ranker and ranker_mode is not RankerMode.auto:
         raise typer.BadParameter("--bypass-ranker cannot be combined with --ranker-mode")
-    resolved_ranker_mode = (
-        RankerMode.bypass
-        if bypass_ranker
-        else ranker_mode.resolve(num_keypoints, height or None, width or None)
-    )
-
-    match extractor_type:
-        case Extractor.superpoint:
-            extractor = SuperPoint(num_keypoints=num_keypoints)
-            num_candidates = num_keypoints
-        case Extractor.disk:
-            extractor = DISK(num_keypoints=num_keypoints)
-            num_candidates = num_keypoints
-        case Extractor.raco_aliked:
-            if opset < 20:
-                raise typer.BadParameter("raco_aliked export requires ONNX opset 20.")
-            extractor = RaCoALIKED(
-                num_keypoints=num_keypoints,
-                portable_deform_conv=portable_deform_conv,
-                ranker_mode=resolved_ranker_mode,
-            )
-            num_candidates = extractor.raco.num_candidates
-            typer.echo(f"RaCo matching policy: {resolved_ranker_mode}")
-    matcher = LightGlue(**extractor_type.lightglue_config, depth_confidence=depth_confidence)
-    pipeline = Pipeline(extractor, matcher).eval()
-    pipeline.fuse_batch_norm()
-
-    if output is None:
-        suffix = "_adaptive" if adaptive_depth else ""
-        output = Path(f"weights/{extractor_type}_lightglue_pipeline{suffix}.onnx")
-
-    output_names = ["keypoints", "matches", "mscores"]
-
-    check_multiple_of(batch_size, 2)
-    check_multiple_of(height, extractor_type.input_dim_divisor)
-    check_multiple_of(width, extractor_type.input_dim_divisor)
-    if (
-        extractor_type is Extractor.raco_aliked
-        and resolved_ranker_mode in {RankerMode.candidate_local, RankerMode.boundary}
-        and ((height and height < 64) or (width and width < 64))
+    if component is not ExportComponent.pipeline and (
+        bypass_ranker or ranker_mode not in {RankerMode.auto, RankerMode.dense}
     ):
-        raise typer.BadParameter("Candidate-local RaCo ranking requires height and width of at least 64")
+        raise typer.BadParameter("RaCo matching ranker options apply to pipeline exports")
 
-    if height > 0 and width > 0 and num_candidates > height * width:
-        raise typer.BadParameter(
-            f"The extractor requires {num_candidates} candidate locations, more than the {height * width} pixels."
-        )
+    suffix = "_adaptive" if adaptive_depth else ""
+    model: torch.nn.Module
+    num_candidates = num_keypoints
+    if component is ExportComponent.matcher:
+        check_multiple_of(batch_size, 2)
+        model = LightGlue(**extractor_type.lightglue_config, depth_confidence=depth_confidence).eval()
+        output = output or Path(f"weights/{extractor_type}_lightglue{suffix}.onnx")
+        output_names = ["matches", "mscores"]
+    else:
+        divisor = extractor_type.input_dim_divisor
+        check_multiple_of(height, divisor)
+        check_multiple_of(width, divisor)
+        if component is ExportComponent.pipeline:
+            check_multiple_of(batch_size, 2)
+        match extractor_type:
+            case Extractor.superpoint:
+                extractor = SuperPoint(num_keypoints=num_keypoints)
+            case Extractor.disk:
+                extractor = DISK(num_keypoints=num_keypoints)
+            case Extractor.raco_aliked:
+                if opset < 20:
+                    raise typer.BadParameter("raco_aliked export requires ONNX opset 20.")
+                if component is ExportComponent.extractor:
+                    resolved_ranker_mode = RankerMode.dense
+                elif bypass_ranker:
+                    resolved_ranker_mode = RankerMode.bypass
+                else:
+                    resolved_ranker_mode = ranker_mode.resolve(num_keypoints, height or None, width or None)
+                if resolved_ranker_mode in {RankerMode.candidate_local, RankerMode.boundary} and (
+                    (height and height < 64) or (width and width < 64)
+                ):
+                    raise typer.BadParameter("Candidate-local RaCo ranking requires height and width of at least 64")
+                extractor = RaCoALIKED(
+                    num_keypoints=num_keypoints,
+                    portable_deform_conv=portable_deform_conv,
+                    ranker_mode=resolved_ranker_mode,
+                )
+                num_candidates = extractor.raco.num_candidates
+                typer.echo(f"RaCo matching policy: {resolved_ranker_mode}")
+        if height > 0 and width > 0 and num_candidates > height * width:
+            raise typer.BadParameter(
+                f"The extractor requires {num_candidates} candidate locations, more than the {height * width} pixels."
+            )
+        if component is ExportComponent.extractor:
+            model = extractor.eval()
+            if isinstance(extractor, RaCoALIKED):
+                extractor.fuse_batch_norm()
+            output = output or Path(f"weights/{extractor_type}.onnx")
+            output_names = ["keypoints", "scores", "descriptors"]
+            if extractor_type is Extractor.raco_aliked:
+                output_names.append("ranker_scores")
+        else:
+            matcher = LightGlue(**extractor_type.lightglue_config, depth_confidence=depth_confidence)
+            pipeline = Pipeline(extractor, matcher).eval()
+            pipeline.fuse_batch_norm()
+            model = pipeline
+            output = output or Path(f"weights/{extractor_type}_lightglue_pipeline{suffix}.onnx")
+            output_names = ["keypoints", "matches", "mscores"]
 
     def build_dynamic_shapes() -> tuple[dict[int, object], ...] | None:
         image_shapes: dict[int, object] = {}
         divisor = extractor_type.input_dim_divisor
         square_factor = max(2, ceil(sqrt(num_candidates) / divisor))
         if batch_size == 0:
-            pair_count = torch.export.Dim("pair_count", min=1)
-            image_shapes[0] = 2 * pair_count
+            if component is ExportComponent.extractor:
+                image_shapes[0] = torch.export.Dim("image_count", min=1)
+            else:
+                image_shapes[0] = 2 * torch.export.Dim("pair_count", min=1)
         if height == 0:
             minimum_height_factor = max(2, ceil(num_candidates / width / divisor)) if width else square_factor
             height_factor = torch.export.Dim("height_factor", min=minimum_height_factor)
@@ -182,37 +205,36 @@ def export(
             return onnx_op.Div(self, other)
 
         example_batch = batch_size or 4
-        divisor = extractor_type.input_dim_divisor
-        dynamic_side = max(2 * divisor, ceil(sqrt(num_candidates) / divisor) * divisor)
-        if height == 0 and width > 0:
-            example_height = max(2 * divisor, ceil(num_candidates / width / divisor) * divisor)
-        else:
-            example_height = height or dynamic_side
-        if width == 0 and height > 0:
-            example_width = max(2 * divisor, ceil(num_candidates / height / divisor) * divisor)
-        else:
-            example_width = width or dynamic_side
-        inputs = (torch.zeros(example_batch, extractor_type.input_channels, example_height, example_width),)
-        dynamic_shapes = build_dynamic_shapes()
-        translation_table = {torch.ops.aten.div.Tensor_mode: translate_integer_div}
-        if adaptive_depth:
-            from lightglue_dynamo.adaptive_depth import export_adaptive_pipeline
-
-            export_adaptive_pipeline(
-                pipeline=pipeline,
-                example_images=inputs[0],
-                num_keypoints=num_keypoints,
-                output=output,
-                opset=opset,
-                dynamic_shapes=dynamic_shapes,
-                custom_translation_table=translation_table,
+        if isinstance(model, LightGlue):
+            inputs = (
+                torch.zeros(example_batch, num_keypoints, 2),
+                torch.zeros(example_batch, num_keypoints, model.input_dim),
             )
+            input_names = ["keypoints", "descriptors"]
+            pair_batch = 2 * torch.export.Dim("pair_count", min=1) if batch_size == 0 else None
+            dynamic_shapes = ({0: pair_batch}, {0: pair_batch}) if pair_batch is not None else None
         else:
+            divisor = extractor_type.input_dim_divisor
+            dynamic_side = max(2 * divisor, ceil(sqrt(num_candidates) / divisor) * divisor)
+            if height == 0 and width > 0:
+                example_height = max(2 * divisor, ceil(num_candidates / width / divisor) * divisor)
+            else:
+                example_height = height or dynamic_side
+            if width == 0 and height > 0:
+                example_width = max(2 * divisor, ceil(num_candidates / height / divisor) * divisor)
+            else:
+                example_width = width or dynamic_side
+            inputs = (torch.zeros(example_batch, extractor_type.input_channels, example_height, example_width),)
+            input_names = ["images"]
+            dynamic_shapes = build_dynamic_shapes()
+        translation_table = {torch.ops.aten.div.Tensor_mode: translate_integer_div}
+
+        def export_graph(path: Path) -> None:
             torch.onnx.export(
-                pipeline,
+                model,
                 inputs,
-                str(output),
-                input_names=["images"],
+                str(path),
+                input_names=input_names,
                 output_names=output_names,
                 opset_version=opset,
                 dynamic_shapes=dynamic_shapes,
@@ -222,6 +244,32 @@ def export(
                 custom_translation_table=translation_table,
             )
 
+        if adaptive_depth and isinstance(model, Pipeline):
+            from lightglue_dynamo.adaptive_depth import export_adaptive_pipeline
+
+            export_adaptive_pipeline(
+                pipeline=model,
+                example_images=inputs[0],
+                num_keypoints=num_keypoints,
+                output=output,
+                opset=opset,
+                dynamic_shapes=dynamic_shapes,
+                custom_translation_table=translation_table,
+            )
+        elif adaptive_depth and isinstance(model, LightGlue):
+            from lightglue_dynamo.adaptive_depth import finalize_adaptive_model
+
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(prefix=".lightglue-adaptive-export-", dir=output.parent) as temporary:
+                staged_output = Path(temporary) / output.name
+                export_graph(staged_output)
+                finalize_adaptive_model(onnx.load(staged_output), staged_output, model.n_layers, depth_confidence)
+                staged_output.replace(output)
+        else:
+            if component is not ExportComponent.pipeline:
+                output.parent.mkdir(parents=True, exist_ok=True)
+            export_graph(output)
+
     export_model()
     onnx.checker.check_model(output)
     typer.echo(f"Successfully exported model to {output}")
@@ -229,6 +277,7 @@ def export(
         typer.echo(
             "Converting to FP16. Warning: This FP16 model should NOT be used for TensorRT. TRT provides its own fp16 option."
         )
+        from onnxruntime.transformers.float16 import convert_float_to_float16
         from onnxruntime.transformers.onnx_model import OnnxModel
 
         fp16_model = convert_float_to_float16(onnx.load_model(output))

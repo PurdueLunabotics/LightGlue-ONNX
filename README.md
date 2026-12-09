@@ -111,6 +111,48 @@ uv run lightglue-onnx export raco_aliked \
 </pre>
 </details>
 
+### Standalone ONNX models
+
+Run either export independently. The extractor name selects the checkpoint for
+that component. This example uses SuperPoint. The CLI also accepts `disk` and
+`raco_aliked`.
+
+```shell
+uv run lightglue-onnx export superpoint --component extractor
+uv run lightglue-onnx export superpoint --component matcher
+```
+
+The extractor writes `weights/superpoint.onnx`. It takes `images` in
+`(B, C, H, W)` format and returns pixel `keypoints`, detection `scores`, and
+`descriptors`. RaCo-ALIKED also returns `ranker_scores`. The default batch is
+dynamic and accepts single images. Use `-b 1` to export a fixed single-image
+batch.
+
+The matcher writes `weights/superpoint_lightglue.onnx`. It takes normalized
+`keypoints` of shape `(2B, K, 2)` and `descriptors` of shape `(2B, K, D)`.
+Place the two sets of features for each pair next to each other along the batch
+axis. Set the fixed point count `K` with `--num-keypoints`. Descriptor dimension
+`D` is 256 for SuperPoint and 128 for DISK or RaCo-ALIKED. The outputs are
+`matches`, whose rows contain a pair index and two keypoint indices, and
+`mscores`, which contains the corresponding match confidences.
+
+SuperPoint and DISK use `2 * xy / [width, height] - 1` for matcher coordinates.
+RaCo-ALIKED uses `(xy - [width, height] / 2) / (max(width, height) / 2)`.
+Use `-o` to choose each file's path. Supply your own input arrays to either
+ONNX Runtime session independently.
+
+```python
+import onnxruntime as ort
+
+extractor = ort.InferenceSession("weights/superpoint.onnx", providers=["CPUExecutionProvider"])
+keypoints, scores, descriptors = extractor.run(None, {"images": images})
+
+matcher = ort.InferenceSession("weights/superpoint_lightglue.onnx", providers=["CPUExecutionProvider"])
+matches, mscores = matcher.run(
+    None, {"keypoints": normalized_keypoints, "descriptors": pair_descriptors}
+)
+```
+
 <details>
 <summary>🚀 ONNX Runtime Inference (TensorRT)</summary>
 <pre>
