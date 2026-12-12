@@ -2,18 +2,21 @@ import torch
 import torch.nn.functional as F
 
 from lightglue_dynamo.ops.shape_utils import shape_as_tensor
+from lightglue_dynamo.ops.topk import chunked_topk
 
 from .unet import Unet
 
 
-def heatmap_to_keypoints(heatmap: torch.Tensor, n: int, window_size: int = 5) -> tuple[torch.Tensor, torch.Tensor]:
+def heatmap_to_keypoints(
+    heatmap: torch.Tensor, n: int, window_size: int = 5, *, topk_chunk_size: int | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     # NMS
     b, _, h, w = heatmap.shape
     mask = F.max_pool2d(heatmap, kernel_size=window_size, stride=1, padding=window_size // 2)
     heatmap = torch.where(heatmap == mask, heatmap, torch.zeros_like(heatmap))
 
     # Select top-K
-    top_scores, top_indices = heatmap.reshape(b, h * w).topk(n)
+    top_scores, top_indices = chunked_topk(heatmap.reshape(b, h * w), n, topk_chunk_size, sort_chunks=True)
     shape = shape_as_tensor(heatmap).to(device=top_indices.device)
     w_i = shape[-1]
     top_keypoints = torch.stack([top_indices % w_i, top_indices // w_i], dim=-1)
@@ -27,7 +30,14 @@ class DISK(torch.nn.Module):
     nms_window_size: int
     num_keypoints: int
 
-    def __init__(self, descriptor_dim: int = 128, nms_window_size: int = 5, num_keypoints: int = 1024) -> None:
+    def __init__(
+        self,
+        descriptor_dim: int = 128,
+        nms_window_size: int = 5,
+        num_keypoints: int = 1024,
+        *,
+        topk_chunk_size: int | None = None,
+    ) -> None:
         super().__init__()
         if nms_window_size % 2 != 1:
             raise ValueError(f"window_size has to be odd, got {nms_window_size}")
@@ -35,6 +45,7 @@ class DISK(torch.nn.Module):
         self.descriptor_dim = descriptor_dim  # type: ignore[unresolved-attribute]
         self.nms_window_size = nms_window_size  # type: ignore[unresolved-attribute]
         self.num_keypoints = num_keypoints  # type: ignore[unresolved-attribute]
+        self.topk_chunk_size = topk_chunk_size
 
         self.unet = Unet(in_features=3, size=5, down=[16, 32, 64, 64, 64], up=[64, 64, 64, descriptor_dim + 1])
 
@@ -51,7 +62,9 @@ class DISK(torch.nn.Module):
         descriptors = unet_output[:, : self.descriptor_dim]  # (B, D, H, W)
         heatmaps = unet_output[:, self.descriptor_dim :]  # (B, 1, H, W)
 
-        keypoints, scores = heatmap_to_keypoints(heatmaps, n=self.num_keypoints, window_size=self.nms_window_size)
+        keypoints, scores = heatmap_to_keypoints(
+            heatmaps, n=self.num_keypoints, window_size=self.nms_window_size, topk_chunk_size=self.topk_chunk_size
+        )
 
         descriptors = descriptors.permute(0, 2, 3, 1)
         batches = torch.arange(b, device=image.device)[:, None].expand(b, self.num_keypoints)

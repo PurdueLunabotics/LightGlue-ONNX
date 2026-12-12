@@ -76,6 +76,9 @@ def export(
     component: Annotated[
         ExportComponent, typer.Option(help="Export the pipeline, the extractor, or the LightGlue matcher.")
     ] = ExportComponent.pipeline,
+    topk_chunk_size: Annotated[
+        int, typer.Option(min=0, help="DISK scores per chunk for two-stage TopK. Set to 0 for a single TopK.")
+    ] = 0,
 ) -> None:
     """Export LightGlue to ONNX."""
     import onnx
@@ -115,6 +118,11 @@ def export(
         bypass_ranker or ranker_mode not in {RankerMode.auto, RankerMode.dense}
     ):
         raise typer.BadParameter("RaCo matching ranker options apply to pipeline exports")
+    if topk_chunk_size:
+        if extractor_type is not Extractor.disk or component is ExportComponent.matcher:
+            raise typer.BadParameter("--topk-chunk-size requires an export that includes the DISK extractor")
+        if topk_chunk_size < num_keypoints:
+            raise typer.BadParameter("--topk-chunk-size must be at least --num-keypoints")
 
     suffix = "_adaptive" if adaptive_depth else ""
     model: torch.nn.Module
@@ -134,7 +142,7 @@ def export(
             case Extractor.superpoint:
                 extractor = SuperPoint(num_keypoints=num_keypoints)
             case Extractor.disk:
-                extractor = DISK(num_keypoints=num_keypoints)
+                extractor = DISK(num_keypoints=num_keypoints, topk_chunk_size=topk_chunk_size or None)
             case Extractor.raco_aliked:
                 if opset < 20:
                     raise typer.BadParameter("raco_aliked export requires ONNX opset 20.")

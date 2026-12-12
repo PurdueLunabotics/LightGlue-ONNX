@@ -6,6 +6,7 @@ from torch import nn
 from torch.nn.utils.fusion import fuse_conv_bn_eval
 
 from ..ops.shape_utils import shape_as_tensor
+from ..ops.topk import chunked_topk as _chunked_topk
 
 
 class ConvBlock(nn.Module):
@@ -109,34 +110,6 @@ def _sample(feature_map: torch.Tensor, keypoints: torch.Tensor) -> torch.Tensor:
     sampled = F.grid_sample(feature_map, grid, mode="bilinear", padding_mode="border", align_corners=True)
     sampled = sampled.squeeze(-1).transpose(1, 2)
     return sampled.squeeze(-1) if feature_map.shape[1] == 1 else sampled
-
-
-def _chunked_topk(
-    scores: torch.Tensor, count: int, chunk_size: int | None
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select the exact global top-k through bounded, standard TopK operations.
-
-    TensorRT's TopK latency grows sharply when both the input axis and K are
-    large. Selecting K values from every disjoint chunk cannot discard a
-    member of the global top-k, so a second TopK over their union is equivalent
-    apart from the unspecified ordering of equal values. Keeping this as
-    ordinary tensor operations preserves the direct TopK fallback and avoids a
-    runtime-specific plugin.
-    """
-    if chunk_size is None:
-        top = scores.topk(count)
-        return top.values, top.indices
-    if chunk_size < count:
-        raise ValueError(f"topk_chunk_size ({chunk_size}) must be at least the candidate count ({count})")
-
-    length = scores.shape[-1]
-    padding = -length % chunk_size
-    chunks = F.pad(scores, (0, padding), value=-torch.inf).reshape(scores.shape[0], -1, chunk_size)
-    local_values, local_indices = chunks.topk(count, dim=-1, sorted=False)
-    offsets = torch.arange(chunks.shape[1], device=scores.device, dtype=local_indices.dtype).reshape(1, -1, 1)
-    local_indices = (local_indices + offsets * chunk_size).flatten(1)
-    values, order = local_values.flatten(1).topk(count, dim=-1)
-    return values, local_indices.gather(1, order)
 
 
 class RaCo(nn.Module):

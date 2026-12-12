@@ -60,6 +60,49 @@ def test_export_rejects_ranker_bypass_for_other_extractors() -> None:
     assert "raco_aliked" in result.output
 
 
+@pytest.mark.parametrize("component", ["extractor", "matcher"])
+def test_export_standalone_component(component: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+    import onnxruntime as ort
+
+    _patch_weights(monkeypatch)
+    detector = component == "extractor"
+    expected_checkpoint = "superpoint_v1.pth" if detector else "superpoint_lightglue.pth"
+    loaded_checkpoints = []
+
+    def load_checkpoint(url: str, **kwargs: object) -> dict[str, torch.Tensor]:
+        loaded_checkpoints.append(url.rsplit("/", 1)[-1])
+        return {}
+
+    monkeypatch.setattr(torch.hub, "load_state_dict_from_url", load_checkpoint)
+    path = tmp_path / f"{component}.onnx"
+    args = ["export", "superpoint", "--component", component, "-o", str(path), "--num-keypoints", "128"]
+    if detector:
+        args.extend(["-h", "64", "-w", "80"])
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert loaded_checkpoints == [expected_checkpoint]
+
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    session = ort.InferenceSession(path, options, ["CPUExecutionProvider"])
+    rng = np.random.default_rng(42)
+    if detector:
+        keypoints, scores, descriptors = session.run(
+            ["keypoints", "scores", "descriptors"], {"images": rng.random((1, 1, 64, 80), dtype=np.float32)}
+        )
+        assert keypoints.shape == (1, 128, 2)
+        assert scores.shape == (1, 128)
+        assert descriptors.shape == (1, 128, 256)
+    else:
+        features = {
+            "keypoints": rng.uniform(-1, 1, (2, 128, 2)).astype(np.float32),
+            "descriptors": rng.random((2, 128, 256), dtype=np.float32),
+        }
+        matches, scores = session.run(["matches", "mscores"], features)
+        assert matches.shape == (scores.size, 3)
+
+
 def test_export_and_infer_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import onnx
 
